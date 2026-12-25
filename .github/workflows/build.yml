@@ -1,0 +1,180 @@
+name: Build HMA-OSS-UID 7.3
+
+on:
+  push:
+    paths:
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Moderate-Qi/HMA-OSS-UID (UID7.3)
+        uses: actions/checkout@v4
+        with:
+          repository: Moderate-Qi/HMA-OSS-UID
+          ref: UID7.3
+          submodules: recursive
+          fetch-depth: 0
+          path: src
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Android SDK 37, Build Tools 36.0.0, and NDK r27c
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+
+          echo "=== Available android-37 packages ==="
+          "$SDKMGR" --list | grep -E "platforms;android-37|build-tools;36\.0\.0|ndk;27\." || true
+
+          PKGS=("build-tools;36.0.0" "ndk;27.2.12479018")
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] && PKGS+=("$pkg")
+          done < <("$SDKMGR" --list | awk '{print $1}' | grep -E '^platforms;android-37(\.[0-9]+)?$' | sort -u)
+
+          echo "Installing: ${PKGS[*]}"
+          yes | "$SDKMGR" "${PKGS[@]}"
+
+          echo "=== Installed platforms ==="
+          ls -la "$SDK/platforms"
+          if [ ! -f "$SDK/platforms/android-37.0/android.jar" ]; then
+            JAR_DIR="$(find "$SDK/platforms" -maxdepth 2 -name android.jar -path '*android-37*' | sort | head -n 1 | xargs dirname)"
+            echo "Linking $JAR_DIR -> $SDK/platforms/android-37.0"
+            ln -sfn "$JAR_DIR" "$SDK/platforms/android-37.0"
+          fi
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Generate signing keystore and local.properties
+        working-directory: src
+        run: |
+          set -euo pipefail
+          mkdir -p release-input
+          KEYSTORE="$(pwd)/release-input/hma-oss-uid.jks"
+          STORE_PASS="HmaOssUid73Build!"
+          KEY_ALIAS="hmaoss"
+
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE" \
+            -storetype JKS \
+            -storepass "$STORE_PASS" \
+            -alias "$KEY_ALIAS" \
+            -keypass "$STORE_PASS" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=HMA-OSS-UID, OU=Build, O=Community, L=Internet, ST=None, C=US"
+
+          keytool -exportcert \
+            -keystore "$KEYSTORE" \
+            -storepass "$STORE_PASS" \
+            -alias "$KEY_ALIAS" \
+            -file release-input/manager-cert.der
+
+          cat > local.properties <<EOF
+          sdk.dir=$ANDROID_HOME
+          fileDir=$KEYSTORE
+          storePassword=$STORE_PASS
+          keyAlias=$KEY_ALIAS
+          keyPassword=$STORE_PASS
+          localBuild=true
+          EOF
+
+      - name: Build native, backend, manager, helper, and package ZIP
+        working-directory: src
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+
+          echo "=== 1. build_uid_native.py ==="
+          python3 build_uid_native.py
+
+          echo "=== 2. :zygote:assembleRelease ==="
+          ./gradlew :zygote:assembleRelease --no-daemon
+
+          echo "=== 3. package_uid_payload.py ==="
+          python3 package_uid_payload.py
+
+          echo "=== 4. :app:assembleRelease ==="
+          ./gradlew :app:assembleRelease --no-daemon
+
+          echo "=== 5. Strip profiles, zipalign, and re-sign manager APK ==="
+          MANAGER_RAW="$(ls app/build/outputs/apk/release/*-release.apk | head -n 1)"
+          echo "MANAGER_RAW=$MANAGER_RAW"
+          BACKEND_APK="$(ls zygote/build/outputs/apk/release/*.apk | head -n 1)"
+          echo "BACKEND_APK=$BACKEND_APK"
+
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          python3 publication/strip_manager_profiles.py "$MANAGER_RAW" release-input/manager-stripped.apk
+          "$BT/zipalign" -f -p 4 release-input/manager-stripped.apk release-input/manager-aligned.apk
+          "$BT/apksigner" sign \
+            --ks release-input/hma-oss-uid.jks \
+            --ks-pass pass:HmaOssUid73Build! \
+            --ks-key-alias hmaoss \
+            --key-pass pass:HmaOssUid73Build! \
+            --out release-input/manager-signed.apk \
+            release-input/manager-aligned.apk
+
+          echo "=== Verify signed APKs ==="
+          "$BT/apksigner" verify --verbose --print-certs release-input/manager-signed.apk
+          "$BT/apksigner" verify --verbose --print-certs "$BACKEND_APK"
+
+          echo "=== 6. build_helper.py ==="
+          python3 publication/manager-migration/build_helper.py
+
+          echo "=== 7. package_module.py ==="
+          mkdir -p publication-output
+          OUT_ZIP="publication-output/HMA-OSS-master-179-UID-7.3.zip"
+          python3 publication/package_module.py \
+            --manager release-input/manager-signed.apk \
+            --backend "$BACKEND_APK" \
+            --native uid-native/build/arm64-v8a.so \
+            --helper publication/manager-migration/dex/classes.dex \
+            --certificate release-input/manager-cert.der \
+            --output "$OUT_ZIP"
+
+          sha256sum "$OUT_ZIP" | tee "$OUT_ZIP.sha256"
+          ls -lh "$OUT_ZIP"
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HMA-OSS-master-179-UID-7.3
+          path: |
+            src/publication-output/HMA-OSS-master-179-UID-7.3.zip
+            src/publication-output/HMA-OSS-master-179-UID-7.3.zip.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="UID-7.3"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              src/publication-output/HMA-OSS-master-179-UID-7.3.zip \
+              src/publication-output/HMA-OSS-master-179-UID-7.3.zip.sha256 \
+              --clobber
+          else
+            gh release create "$TAG" \
+              src/publication-output/HMA-OSS-master-179-UID-7.3.zip \
+              src/publication-output/HMA-OSS-master-179-UID-7.3.zip.sha256 \
+              --title "HMA-OSS-master-179-UID-7.3" \
+              --notes "Built from Moderate-Qi/HMA-OSS-UID tag UID7.3 via GitHub Actions."
+          fi
