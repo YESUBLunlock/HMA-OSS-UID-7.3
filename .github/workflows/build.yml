@@ -159,13 +159,13 @@ jobs:
         run: |
           set -euo pipefail
           TAG="UID-7.3"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" \
               src/publication-output/HMA-OSS-master-179-UID-7.3.zip \
               src/publication-output/HMA-OSS-master-179-UID-7.3.zip.sha256 \
               --clobber
           else
-            gh release create "$TAG" \
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
               src/publication-output/HMA-OSS-master-179-UID-7.3.zip \
               src/publication-output/HMA-OSS-master-179-UID-7.3.zip.sha256 \
               --title "HMA-OSS-master-179-UID-7.3" \
