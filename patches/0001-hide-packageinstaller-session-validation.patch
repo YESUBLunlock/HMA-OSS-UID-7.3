@@ -1,0 +1,144 @@
+diff --git a/zygote/src/main/java/org/frknkrc44/hma_oss/zygote/hook/PackageInstallerSessionHook.kt b/zygote/src/main/java/org/frknkrc44/hma_oss/zygote/hook/PackageInstallerSessionHook.kt
+new file mode 100644
+index 0000000..bef5c81
+--- /dev/null
++++ b/zygote/src/main/java/org/frknkrc44/hma_oss/zygote/hook/PackageInstallerSessionHook.kt
+@@ -0,0 +1,105 @@
++package org.frknkrc44.hma_oss.zygote.hook
++
++import android.content.pm.PackageInstaller
++import icu.nullptr.hidemyapplist.common.Constants
++import org.frknkrc44.hma_oss.zygote.service.SystemServerHook.classLoader
++import org.frknkrc44.hma_oss.zygote.util.Logcat.logD
++import org.frknkrc44.hma_oss.zygote.util.Logcat.logI
++import org.frknkrc44.hma_oss.zygote.util.ZLUtils.getIntField
++import org.frknkrc44.hma_oss.zygote.util.ZLUtils.getObjectField
++import org.frknkrc44.hma_oss.zygote.util.ZLUtils.thisObject
++import org.frknkrc44.hma_oss.zygote.util.ZygoteConstants.PACKAGE_INSTALLER_SESSION_CLASS
++import org.frknkrc44.hma_oss.zygote.util.ZygoteConstants.PACKAGE_MANAGER_EXCEPTION_CLASS
++import java.lang.reflect.Constructor
++
++class PackageInstallerSessionHook : PmsHookTargetBase() {
++    override val TAG = "PackageInstallerSessionHook"
++
++    companion object {
++        private const val INSTALL_FAILED_INVALID_APK = -2
++        private const val MISSING_BASE_PACKAGE_MSG = "Missing existing base package"
++    }
++
++    private val packageInstallerSessionClass: Class<*>? by lazy {
++        runCatching { classLoader.loadClass(PACKAGE_INSTALLER_SESSION_CLASS) }.getOrNull()
++    }
++
++    private val packageManagerExceptionConstructor: Constructor<*>? by lazy {
++        runCatching {
++            classLoader.loadClass(PACKAGE_MANAGER_EXCEPTION_CLASS)
++                .getDeclaredConstructor(Int::class.java, String::class.java)
++                .apply { isAccessible = true }
++        }.getOrNull()
++    }
++
++    override fun load() {
++        hooker.apply {
++            hookBefore(
++                PACKAGE_INSTALLER_SESSION_CLASS,
++                "validateApkInstallLocked",
++                0,
++            ) { methodName, frame, hookData ->
++                val session = frame.thisObject
++                val sessionClass = packageInstallerSessionClass ?: session.javaClass
++
++                val params = runCatching {
++                    getObjectField(session, "params", sessionClass) as? PackageInstaller.SessionParams
++                }.getOrNull() ?: return@hookBefore
++
++                val mode = runCatching {
++                    getIntField(params, "mode", PackageInstaller.SessionParams::class.java)
++                }.getOrNull() ?: return@hookBefore
++                if (mode != PackageInstaller.SessionParams.MODE_INHERIT_EXISTING) return@hookBefore
++
++                val targetApp = runCatching {
++                    getObjectField(
++                        params,
++                        "appPackageName",
++                        PackageInstaller.SessionParams::class.java,
++                    ) as? String
++                }.getOrNull() ?: return@hookBefore
++
++                val installerUid = runCatching {
++                    getIntField(session, "mInstallerUid", sessionClass)
++                }.getOrElse {
++                    runCatching {
++                        getIntField(session, "mOriginalInstallerUid", sessionClass)
++                    }.getOrNull()
++                } ?: return@hookBefore
++
++                if (installerUid <= 0 || installerUid == Constants.UID_SYSTEM) return@hookBefore
++
++                val shouldHide = if (dataHolder.shouldHideFromUid(installerUid, targetApp) == true) {
++                    service.increasePMFilterCount(installerUid)
++                    logD(TAG) { "@$methodName caller cache: $installerUid, target: $targetApp" }
++                    true
++                } else {
++                    val callingApps = getPackagesForUidLocal(installerUid)
++                    val caller = callingApps.firstOrNull { service.shouldHide(it, targetApp) }
++                    if (caller != null) {
++                        logD(TAG) { "@$methodName caller: $installerUid $caller, target: $targetApp" }
++                        val last = lastFilteredApp.getAndSet(caller)
++                        if (last != caller) logI(TAG) { "@$methodName: query from $caller" }
++                        dataHolder.putShouldHideUidCache(installerUid, caller, targetApp)
++                        service.increasePMFilterCount(caller)
++                        true
++                    } else {
++                        false
++                    }
++                }
++
++                if (!shouldHide) return@hookBefore
++
++                val exception = runCatching {
++                    packageManagerExceptionConstructor?.newInstance(
++                        INSTALL_FAILED_INVALID_APK,
++                        MISSING_BASE_PACKAGE_MSG,
++                    ) as? Throwable
++                }.getOrNull() ?: return@hookBefore
++
++                hookData.throwable = exception
++                hookData.result = null
++            }
++        }
++    }
++}
+diff --git a/zygote/src/main/java/org/frknkrc44/hma_oss/zygote/service/HMAService.kt b/zygote/src/main/java/org/frknkrc44/hma_oss/zygote/service/HMAService.kt
+index e721bc7..05f021c 100644
+--- a/zygote/src/main/java/org/frknkrc44/hma_oss/zygote/service/HMAService.kt
++++ b/zygote/src/main/java/org/frknkrc44/hma_oss/zygote/service/HMAService.kt
+@@ -45,6 +45,7 @@ import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget29
+ import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget30
+ import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget33
+ import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget34
++import org.frknkrc44.hma_oss.zygote.hook.PackageInstallerSessionHook
+ import org.frknkrc44.hma_oss.zygote.hook.PermissionManagerHook
+ import org.frknkrc44.hma_oss.zygote.hook.PmsHookPMN
+ import org.frknkrc44.hma_oss.zygote.hook.PmsHookTarget29
+@@ -348,6 +349,7 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
+         frameworkHooks.add(UsageStatsHook())
+         frameworkHooks.add(DpmHook())
+         frameworkHooks.add(PmsHookPMN())
++        frameworkHooks.add(PackageInstallerSessionHook())
+         frameworkHooks.add(AccountManagerHook())
+ 
+         // this detection is fixed at QPR2 Beta6, thanks avira for finding this
+diff --git a/zygote/src/main/java/org/frknkrc44/hma_oss/zygote/util/ZygoteConstants.kt b/zygote/src/main/java/org/frknkrc44/hma_oss/zygote/util/ZygoteConstants.kt
+index cda8801..287907d 100644
+--- a/zygote/src/main/java/org/frknkrc44/hma_oss/zygote/util/ZygoteConstants.kt
++++ b/zygote/src/main/java/org/frknkrc44/hma_oss/zygote/util/ZygoteConstants.kt
+@@ -36,6 +36,8 @@ object ZygoteConstants {
+     const val ACCOUNT_MANAGER_SERVICE_CLASS = "com.android.server.accounts.AccountManagerService"
+     const val SYNC_MANAGER_CLASS = "com.android.server.content.SyncManager"
+     const val PACKAGE_INSTALLER_SERVICE_CLASS = "com.android.server.pm.PackageInstallerService"
++    const val PACKAGE_INSTALLER_SESSION_CLASS = "com.android.server.pm.PackageInstallerSession"
++    const val PACKAGE_MANAGER_EXCEPTION_CLASS = "com.android.server.pm.PackageManagerException"
+     const val INSTALLER_CLASS = "com.android.server.pm.Installer"
+ 
+     const val CONSTRUCTOR_METHOD_NAME = "<init>"
